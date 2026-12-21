@@ -554,6 +554,8 @@ pub struct Socket<'a> {
     local_rx_dup_acks: u8,
     /// If a fast retransmit needs to occur
     pending_fast_retransmit: bool,
+    /// Next previously transmitted sequence to send on a replacement link.
+    retransmit_from: Option<TcpSeqNumber>,
 
     /// Duration for Delayed ACK. If None no ACKs will be delayed.
     ack_delay: Option<Duration>,
@@ -645,6 +647,7 @@ impl<'a> Socket<'a> {
             local_rx_last_seq: None,
             local_rx_dup_acks: 0,
             pending_fast_retransmit: false,
+            retransmit_from: None,
             ack_delay: Some(ACK_DELAY_DEFAULT),
             ack_delay_timer: AckDelayTimer::Idle,
             challenge_ack_timer: Instant::from_secs(0),
@@ -1003,6 +1006,7 @@ impl<'a> Socket<'a> {
         self.remote_seq_no = TcpSeqNumber::default();
         self.remote_last_seq = TcpSeqNumber::default();
         self.remote_last_ack = None;
+        self.retransmit_from = None;
         self.remote_last_win = 0;
         self.remote_win_len = 0;
         self.remote_win_scale = None;
@@ -1478,6 +1482,20 @@ impl<'a> Socket<'a> {
         self.tx_buffer.len()
     }
 
+    /// Schedule an immediate ACK and retransmission of outstanding segments after
+    /// a link change. Poll the interface to transmit them. The peer's receive
+    /// window still applies and the retransmission timer keeps its deadline.
+    ///
+    /// Does nothing on a closed or listening socket.
+    pub fn retransmit_after_link_change(&mut self) {
+        if matches!(self.state, State::SynSent | State::SynReceived) && self.flight_size() == 0 {
+            return;
+        }
+        if self.is_active() || self.state == State::TimeWait {
+            self.retransmit_from = Some(self.local_seq_no);
+        }
+    }
+
     /// Number of octets transmitted but not yet ACKed.
     fn flight_size(&self) -> usize {
         self.remote_last_seq - self.local_seq_no
@@ -1505,6 +1523,9 @@ impl<'a> Socket<'a> {
         }
 
         self.state = state;
+        if matches!(state, State::Closed | State::Listen) {
+            self.retransmit_from = None;
+        }
 
         #[cfg(feature = "async")]
         {
@@ -2384,6 +2405,10 @@ impl<'a> Socket<'a> {
     }
 
     fn seq_to_transmit(&self, cx: &mut Context) -> bool {
+        if self.retransmit_from.is_some() {
+            return true;
+        }
+
         // Fast retransmits should always send, even if later congestion checks would disallow
         if self.pending_fast_retransmit && !self.tx_buffer.is_empty() {
             return true;
@@ -2573,6 +2598,7 @@ impl<'a> Socket<'a> {
                 // had sent them. This will cause all data in the queue
                 // to be sent again.
                 self.remote_last_seq = self.local_seq_no;
+                self.retransmit_from = None;
 
                 // Inform RTTE, so that it can can handle RTO backoff
                 self.rtte.on_rto();
@@ -2725,7 +2751,15 @@ impl<'a> Socket<'a> {
                 let local_mss = cx.ip_mtu() - ip_repr.header_len() - TCP_HEADER_LEN;
                 let effective_mss = local_mss.min(self.remote_mss).saturating_sub(options_len);
 
-                let offset = if self.pending_fast_retransmit {
+                let offset = if let Some(next) = self.retransmit_from {
+                    // An ACK can advance the left edge between polls.
+                    repr.seq_number = next.max(self.local_seq_no).min(self.remote_last_seq);
+                    let offset = repr.seq_number - self.local_seq_no;
+                    let end = self.flight_size().min(self.remote_win_len);
+                    let size = end.saturating_sub(offset).min(effective_mss);
+                    repr.payload = self.tx_buffer.get_allocated(offset, size);
+                    offset
+                } else if self.pending_fast_retransmit {
                     let size = effective_mss.min(self.tx_buffer.len());
                     repr.seq_number = self.local_seq_no;
                     repr.payload = self.tx_buffer.get_allocated(0, size);
@@ -2815,7 +2849,11 @@ impl<'a> Socket<'a> {
                 // flags, depending on whether the transmit half of the connection is open.
                 if offset + repr.payload.len() == self.tx_buffer.len() {
                     match self.state {
-                        State::FinWait1 | State::LastAck | State::Closing => {
+                        State::FinWait1 | State::LastAck | State::Closing
+                            if self.retransmit_from.is_none()
+                                || self.flight_size().min(self.remote_win_len)
+                                    > self.tx_buffer.len() =>
+                        {
                             repr.control = TcpControl::Fin
                         }
                         State::Established | State::CloseWait if !repr.payload.is_empty() => {
@@ -2835,7 +2873,10 @@ impl<'a> Socket<'a> {
         // sequence space will elicit an ACK, we only need to send an explicit packet if we
         // couldn't fill the sequence space with anything.
         let is_keep_alive;
-        if self.timer.should_keep_alive(cx.now()) && repr.is_empty() {
+        if self.retransmit_from.is_none()
+            && self.timer.should_keep_alive(cx.now())
+            && repr.is_empty()
+        {
             repr.seq_number = repr.seq_number - 1;
             repr.payload = b"\x00"; // RFC 1122 says we should do this
             is_keep_alive = true;
@@ -2881,6 +2922,19 @@ impl<'a> Socket<'a> {
         // for sure will not be successfully transmitted.
         ip_repr.set_payload_len(repr.buffer_len());
         emit(cx, packet_meta, (ip_repr, repr))?;
+
+        if self.retransmit_from.is_some() {
+            // A retransmission is already counted in the flight size and timed by the original send.
+            if repr.segment_len() != 0 {
+                self.rtte.on_retransmit();
+            }
+            let next = repr.seq_number + repr.segment_len();
+            let end = self.local_seq_no + self.flight_size().min(self.remote_win_len);
+            self.retransmit_from = (repr.segment_len() != 0 && next < end).then_some(next);
+            self.remote_last_ack = repr.ack_number;
+            self.remote_last_win = repr.window_len;
+            return Ok(());
+        }
 
         // We have successfully emitted, if this was a fast retransmission it is not pending anymore
         self.pending_fast_retransmit = false;
@@ -4915,6 +4969,73 @@ mod test {
                 seq_number: LOCAL_SEQ + 1 + 6,
                 ack_number: Some(REMOTE_SEQ + 1),
                 payload: &b"foobar"[..],
+                ..RECV_TEMPL
+            }]
+        );
+    }
+
+    #[test]
+    fn test_link_change_retransmits_only_unacknowledged_data() {
+        let mut s = socket_established();
+        s.remote_mss = 3;
+        s.send_slice(b"abcdef").unwrap();
+        let segment = |offset: usize, payload: &'static [u8]| TcpRepr {
+            seq_number: LOCAL_SEQ + 1 + offset,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload,
+            ..RECV_TEMPL
+        };
+        recv!(s, [segment(0, b"abc"), segment(3, b"def")]);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 2),
+                ..SEND_TEMPL
+            }
+        );
+        let timer = s.timer;
+        let frontier = s.remote_last_seq;
+        s.retransmit_after_link_change();
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+        recv!(s, time 1, [segment(1, b"bcd"), segment(4, b"ef")]);
+        assert_eq!(s.timer, timer);
+        assert_eq!(s.remote_last_seq, frontier);
+        assert_eq!(s.send_queue(), 5);
+        s.remote_win_len = 0;
+        s.retransmit_after_link_change();
+        recv!(s, time 2, [segment(1, b"")]);
+        assert_eq!(s.remote_win_len, 0);
+        assert_eq!(s.timer, timer);
+    }
+
+    #[test]
+    fn test_link_change_retries_fin_only_after_successful_emit() {
+        let mut s = socket_fin_wait_1();
+        let fin = TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            ..RECV_TEMPL
+        };
+        recv!(s, [fin]);
+        let timer = s.timer;
+        s.retransmit_after_link_change();
+        assert_eq!(s.socket.dispatch(&mut s.cx, |_, _, _| Err(())), Err(()));
+        recv!(s, time 1, [fin]);
+        assert_eq!(s.timer, timer);
+        assert_eq!(s.remote_last_seq, LOCAL_SEQ + 2);
+    }
+
+    #[test]
+    fn test_link_change_acknowledges_idle_connection() {
+        let mut s = socket_established();
+        s.retransmit_after_link_change();
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
                 ..RECV_TEMPL
             }]
         );
