@@ -1811,7 +1811,8 @@ impl<'a> Socket<'a> {
 
         let window_start = self.remote_seq_no + self.rx_buffer.len();
         let window_end = if let Some(last_ack) = self.remote_last_ack {
-            last_ack + ((self.remote_last_win as usize) << self.remote_win_shift)
+            let last_win = (self.remote_last_win as usize) << self.remote_win_shift;
+            window_start + last_win.saturating_sub(window_start - last_ack)
         } else {
             window_start
         };
@@ -2526,11 +2527,7 @@ impl<'a> Socket<'a> {
     /// <https://elixir.bootlin.com/linux/v6.9.9/source/net/ipv4/tcp.c#L1472>.
     fn window_to_update(&self) -> bool {
         match self.state {
-            State::SynSent
-            | State::SynReceived
-            | State::Established
-            | State::FinWait1
-            | State::FinWait2 => {
+            State::Established | State::FinWait1 | State::FinWait2 => {
                 let new_win = self.scaled_window();
                 if let Some(last_win) = self.last_scaled_window() {
                     new_win > 0 && new_win / 2 >= last_win
@@ -2932,7 +2929,11 @@ impl<'a> Socket<'a> {
             let end = self.local_seq_no + self.flight_size().min(self.remote_win_len);
             self.retransmit_from = (repr.segment_len() != 0 && next < end).then_some(next);
             self.remote_last_ack = repr.ack_number;
-            self.remote_last_win = repr.window_len;
+            self.remote_last_win = if repr.control == TcpControl::Syn {
+                repr.window_len >> self.remote_win_shift
+            } else {
+                repr.window_len
+            };
             return Ok(());
         }
 
@@ -2974,7 +2975,11 @@ impl<'a> Socket<'a> {
             .remote_last_seq
             .max(repr.seq_number + repr.segment_len());
         self.remote_last_ack = repr.ack_number;
-        self.remote_last_win = repr.window_len;
+        self.remote_last_win = if repr.control == TcpControl::Syn {
+            repr.window_len >> self.remote_win_shift
+        } else {
+            repr.window_len
+        };
 
         if repr.segment_len() > 0 {
             self.rtte
@@ -10417,5 +10422,115 @@ mod test {
         s.send_slice(b"def").unwrap();
         recv_nothing!(s);
         assert_eq!(s.state, State::Closed);
+    }
+
+    #[test]
+    fn test_syn_ack_scales_remote_last_win_and_bounds_rx_burst() {
+        let rx_cap = 256 << 10;
+        let mut s = socket_with_buffer_sizes(64, rx_cap);
+        s.listen(LOCAL_END).unwrap();
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: Some(0),
+                ..SEND_TEMPL
+            }
+        );
+        let local_seq = s.local_seq_no;
+        let win_shift = s.remote_win_shift;
+        // SYN|ACK advertises unscaled u16::MAX on the wire, but remote_last_win stores scaled units.
+        recv!(
+            s,
+            [TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: local_seq,
+                ack_number: Some(REMOTE_SEQ + 1),
+                window_len: u16::MAX,
+                window_scale: Some(win_shift),
+                max_seg_size: Some(BASE_MSS),
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.remote_last_win, u16::MAX >> win_shift);
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(local_seq + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        // Bursting more than rx_cap before any further ACK must clamp to the advertised window
+        // instead of panicking in RingBuffer::enqueue_unallocated.
+        let chunk = vec![0x55u8; 60_000];
+        for i in 0..6 {
+            let seq = REMOTE_SEQ + 1 + i * chunk.len();
+            let _ = send(
+                &mut s,
+                Instant::ZERO,
+                &TcpRepr {
+                    seq_number: seq,
+                    ack_number: Some(local_seq + 1),
+                    payload: &chunk,
+                    ..SEND_TEMPL
+                },
+            );
+        }
+        assert!(s.rx_buffer.len() <= rx_cap);
+    }
+
+    #[test]
+    fn test_zero_window_fin_with_antipodal_seq_does_not_panic() {
+        let mut s = socket_established_with_buffer_sizes(64, 64);
+        let fill = vec![0xaa; 64];
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &fill,
+                ..SEND_TEMPL
+            }
+        );
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 64),
+                window_len: 0,
+                ..RECV_TEMPL
+            }]
+        );
+        assert_eq!(s.remote_last_win, 0);
+        // In-window FIN advances remote_seq_no past remote_last_ack while remote_last_win == 0.
+        let _ = send(
+            &mut s,
+            Instant::ZERO,
+            &TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 64,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            },
+        );
+        let last_ack = s.remote_last_ack.unwrap();
+        let antipodal = TcpSeqNumber(last_ack.0 ^ i32::MIN);
+        // Both empty and non-empty antipodal segments must be rejected without panicking.
+        for payload in [&[][..], &[1u8][..]] {
+            let _ = send(
+                &mut s,
+                Instant::ZERO,
+                &TcpRepr {
+                    seq_number: antipodal,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    payload,
+                    ..SEND_TEMPL
+                },
+            );
+        }
     }
 }
